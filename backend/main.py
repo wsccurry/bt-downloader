@@ -3,16 +3,28 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
 from config import load_config
+from engine import TorrentEngine
+from api.tasks import router as tasks_router
+from api.settings import router as settings_router
+from api.stream import router as stream_router
+from api.ws import router as ws_router
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     config = load_config()
     Path(config.download_dir).mkdir(parents=True, exist_ok=True)
+
+    engine = TorrentEngine.get_instance(config)
+    engine.start()
+    app.state.engine = engine
+    app.state.config = config
+
     yield
+
+    engine.stop()
 
 
 app = FastAPI(title="BT Downloader", lifespan=lifespan)
@@ -25,7 +37,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-@app.get("/api/stats")
-async def get_stats():
-    return {"active_tasks": 0, "total_tasks": 0, "download_rate": 0, "upload_rate": 0}
+app.include_router(tasks_router, prefix="/api")
+app.include_router(settings_router, prefix="/api")
+app.include_router(stream_router, prefix="/api")
+app.include_router(ws_router)
