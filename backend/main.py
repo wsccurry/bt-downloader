@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from config import load_config
 from engine import TorrentEngine
+from models import GlobalStats
 from api.tasks import router as tasks_router
 from api.settings import router as settings_router
 from api.stream import router as stream_router
@@ -41,3 +42,17 @@ app.include_router(tasks_router, prefix="/api")
 app.include_router(settings_router, prefix="/api")
 app.include_router(stream_router, prefix="/api")
 app.include_router(ws_router)
+
+
+@app.get("/api/stats", response_model=GlobalStats)
+async def get_stats():
+    engine = app.state.engine
+    if not engine:
+        return GlobalStats()
+    tasks_list = engine.get_all_status()
+    return GlobalStats(
+        download_rate=sum(t.download_rate for t in tasks_list),
+        upload_rate=sum(t.upload_rate for t in tasks_list),
+        active_tasks=sum(1 for t in tasks_list if t.state in ("downloading", "downloading_metadata")),
+        total_tasks=len(tasks_list),
+    )
