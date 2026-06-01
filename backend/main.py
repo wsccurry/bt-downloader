@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -23,8 +24,22 @@ async def lifespan(app: FastAPI):
     app.state.engine = engine
     app.state.config = config
 
+    async def broadcast_status():
+        while True:
+            tasks_list = engine.get_all_status()
+            data = {
+                "type": "task_update",
+                "tasks": [t.model_dump() for t in tasks_list],
+            }
+            from api.ws import manager
+            await manager.broadcast(data)
+            await asyncio.sleep(1)
+
+    broadcast_task = asyncio.create_task(broadcast_status())
+
     yield
 
+    broadcast_task.cancel()
     engine.stop()
 
 
