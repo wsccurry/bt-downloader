@@ -6,6 +6,7 @@ from pathlib import Path
 
 from config import AppConfig
 from models import TaskStatus, FileInfo, STATE_MAP, TorrentState
+from services.tracker_updater import TrackerUpdater
 
 
 class TorrentEngine:
@@ -74,6 +75,10 @@ class TorrentEngine:
 
         self.session = lt.session(sp)
 
+        self.tracker_updater = TrackerUpdater(self.config.tracker_list_url)
+        if self.config.auto_update_trackers:
+            self.tracker_updater.start()
+
         self._running = True
         self._thread = threading.Thread(target=self._alert_loop, daemon=True)
         self._thread.start()
@@ -82,6 +87,8 @@ class TorrentEngine:
         self._running = False
         if self._thread:
             self._thread.join(timeout=5)
+        if hasattr(self, "tracker_updater"):
+            self.tracker_updater.stop()
         if self.session:
             self.session.pause()
             for task_id, h in self.handles.items():
@@ -131,6 +138,10 @@ class TorrentEngine:
             self._id_counter += 1
             task_id = str(self._id_counter)
             self.handles[task_id] = handle
+
+        if hasattr(self, 'tracker_updater'):
+            for url in self.tracker_updater.get_trackers():
+                handle.add_tracker(lt.announce_entry(url))
 
         return task_id
 
