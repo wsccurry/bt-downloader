@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from config import load_config
 from engine import TorrentEngine
@@ -71,3 +72,10 @@ async def get_stats():
         active_tasks=sum(1 for t in tasks_list if t.state in ("downloading", "downloading_metadata")),
         total_tasks=len(tasks_list),
     )
+
+
+import os
+
+static_dir = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
+if os.path.isdir(static_dir):
+    app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")

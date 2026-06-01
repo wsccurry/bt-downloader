@@ -1,0 +1,15 @@
+services:
+  bt-downloader:
+    build: .
+    ports:
+      - "8080:8080"
+      - "6881:6881/tcp"
+      - "6881:6881/udp"
+    volumes:
+      - bt-downloads:/root/Downloads/bt-downloader
+      - bt-config:/root/.bt-downloader
+    restart: unless-stopped
+
+volumes:
+  bt-downloads:
+  bt-config:
