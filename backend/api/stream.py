@@ -1,18 +1,69 @@
 import asyncio
+import logging
+import time
 import libtorrent as lt
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import StreamingResponse
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
 
+STREAM_TIMEOUT = 60
 
-def get_engine(request: Request):
-    return request.app.state.engine
+MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".mp3": "audio/mpeg",
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+    ".webm": "video/webm",
+}
+
+
+def _detect_content_type(filename: str) -> str:
+    lower = filename.lower()
+    for ext, ct in MEDIA_TYPES.items():
+        if lower.endswith(ext):
+            return ct
+    return "application/octet-stream"
+
+
+def _parse_range(range_header: str, file_size: int):
+    start_byte = 0
+    end_byte = file_size - 1
+    if not range_header:
+        return start_byte, end_byte
+
+    try:
+        unit, spec = range_header.strip().split("=", 1)
+        if unit.strip() != "bytes":
+            return start_byte, end_byte
+        parts = spec.strip().split("-", 1)
+        if parts[0]:
+            start_byte = int(parts[0])
+        else:
+            start_byte = 0
+        if parts[1]:
+            end_byte = int(parts[1])
+        else:
+            end_byte = file_size - 1
+    except (ValueError, IndexError):
+        return 0, file_size - 1
+
+    if start_byte < 0:
+        start_byte = 0
+    if end_byte >= file_size:
+        end_byte = file_size - 1
+    if start_byte > end_byte:
+        return 0, file_size - 1
+    return start_byte, end_byte
 
 
 @router.get("/tasks/{task_id}/stream/{file_index}")
 async def stream_file(request: Request, task_id: str, file_index: int):
-    engine = get_engine(request)
+    engine = request.app.state.engine
 
     try:
         h = engine.get_handle_for_stream(task_id)
@@ -28,6 +79,9 @@ async def stream_file(request: Request, task_id: str, file_index: int):
 
     fi = ti.file_at(file_index)
     file_size = fi.size
+    if file_size == 0:
+        raise HTTPException(status_code=400, detail="File is empty")
+
     file_offset = fi.offset
     piece_length = ti.piece_length()
     start_piece = file_offset // piece_length
@@ -38,27 +92,10 @@ async def stream_file(request: Request, task_id: str, file_index: int):
     for i in range(start_piece, min(start_piece + 20, end_piece + 1)):
         engine.set_piece_deadline(task_id, i, (i - start_piece) * 200)
 
-    file_name = fi.path.lower()
-    content_type = "video/mp4"
-    if file_name.endswith(".mkv"):
-        content_type = "video/x-matroska"
-    elif file_name.endswith(".avi"):
-        content_type = "video/x-msvideo"
-    elif file_name.endswith(".mp3"):
-        content_type = "audio/mpeg"
-    elif file_name.endswith(".flac"):
-        content_type = "audio/flac"
+    content_type = _detect_content_type(fi.path)
 
     range_header = request.headers.get("range")
-    if range_header:
-        range_spec = range_header.strip().split("=")[-1]
-        parts = range_spec.split("-")
-        start_byte = int(parts[0]) if parts[0] else 0
-        end_byte = int(parts[1]) if parts[1] else file_size - 1
-    else:
-        start_byte = 0
-        end_byte = file_size - 1
-
+    start_byte, end_byte = _parse_range(range_header, file_size)
     content_length = end_byte - start_byte + 1
 
     req_start_piece = (file_offset + start_byte) // piece_length
@@ -67,50 +104,69 @@ async def stream_file(request: Request, task_id: str, file_index: int):
     for i in range(req_start_piece, min(req_start_piece + 30, req_end_piece + 1)):
         engine.set_piece_deadline(task_id, i, (i - req_start_piece) * 100)
 
+    captured_handle = h
+
     async def generate():
-        current_piece = req_start_piece
         pending_pieces: dict[int, bytes] = {}
-        next_to_yield = current_piece
+        next_to_yield = req_start_piece
+        last_progress = time.monotonic()
 
-        for i in range(current_piece, min(current_piece + 5, req_end_piece + 1)):
-            engine.read_piece(task_id, i)
+        for i in range(next_to_yield, min(next_to_yield + 5, req_end_piece + 1)):
+            try:
+                engine.read_piece(task_id, i)
+            except KeyError:
+                return
 
-        while next_to_yield <= req_end_piece:
-            if next_to_yield in pending_pieces:
-                data = pending_pieces.pop(next_to_yield)
+        try:
+            while next_to_yield <= req_end_piece:
+                if next_to_yield in pending_pieces:
+                    data = pending_pieces.pop(next_to_yield)
 
-                piece_start = next_to_yield * piece_length - file_offset
-                piece_end = piece_start + len(data) - 1
+                    piece_start = next_to_yield * piece_length - file_offset
+                    trim_start = max(0, start_byte - piece_start)
+                    trim_end = min(len(data) - 1, end_byte - piece_start)
+                    if trim_start <= trim_end:
+                        yield data[trim_start:trim_end + 1]
 
-                trim_start = max(0, start_byte - piece_start)
-                trim_end = min(len(data) - 1, end_byte - piece_start)
-                if trim_start <= trim_end:
-                    yield data[trim_start:trim_end + 1]
+                    next_to_yield += 1
+                    last_progress = time.monotonic()
 
-                next_to_yield += 1
+                    ahead = next_to_yield + 5
+                    if ahead <= req_end_piece:
+                        engine.read_piece(task_id, ahead)
+                    continue
 
-                ahead = next_to_yield + 5
-                if ahead <= req_end_piece:
-                    engine.read_piece(task_id, ahead)
-                continue
+                if time.monotonic() - last_progress > STREAM_TIMEOUT:
+                    logger.warning("Stream timeout for task %s at piece %d", task_id, next_to_yield)
+                    return
 
-            alerts = engine.session.pop_alerts()
-            for alert in alerts:
-                if isinstance(alert, lt.read_piece_alert) and not alert.error:
-                    for tid, handle in engine.handles.items():
-                        if handle.is_valid() and alert.handle == handle:
+                alerts = engine.pop_alerts()
+                for alert in alerts:
+                    if isinstance(alert, lt.read_piece_alert) and not alert.error:
+                        if alert.handle == captured_handle:
                             pending_pieces[alert.piece] = bytes(alert.buffer[:alert.size])
-                            break
 
-            await asyncio.sleep(0.05)
+                if len(pending_pieces) > 20:
+                    to_discard = [k for k in pending_pieces if k < next_to_yield]
+                    for k in to_discard:
+                        del pending_pieces[k]
+
+                await asyncio.sleep(0.05)
+        finally:
+            if next_to_yield > req_end_piece:
+                try:
+                    engine.sequential_download(task_id, enable=False)
+                except KeyError:
+                    pass
 
     headers = {
         "Content-Type": content_type,
         "Accept-Ranges": "bytes",
-        "Content-Range": f"bytes {start_byte}-{end_byte}/{file_size}",
         "Content-Length": str(content_length),
         "Cache-Control": "no-cache",
     }
+    if range_header:
+        headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{file_size}"
 
     return StreamingResponse(
         generate(),

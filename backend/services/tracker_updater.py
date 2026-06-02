@@ -1,14 +1,17 @@
+import logging
 import threading
 import time
 from typing import Optional
 import httpx
+
+logger = logging.getLogger(__name__)
 
 
 class TrackerUpdater:
     def __init__(self, url: str, update_interval: int = 3600):
         self.url = url
         self.update_interval = update_interval
-        self.trackers: list[str] = []
+        self._trackers: list[str] = []
         self._running = False
         self._thread: Optional[threading.Thread] = None
 
@@ -33,9 +36,10 @@ class TrackerUpdater:
             resp = httpx.get(self.url, timeout=15)
             if resp.status_code == 200:
                 lines = resp.text.strip().splitlines()
-                self.trackers = [l.strip() for l in lines if l.strip()]
+                self._trackers = [l.strip() for l in lines if l.strip()]
+                logger.info("Updated tracker list: %d trackers", len(self._trackers))
         except Exception:
-            pass
+            logger.warning("Failed to fetch tracker list from %s", self.url)
 
     def get_trackers(self) -> list[str]:
-        return self.trackers
+        return list(self._trackers)

@@ -3,9 +3,10 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Request, UploadFile, File, Form, HTTPException
-from pydantic import BaseModel
 
 from models import TaskStatus, FileInfo
+
+MAX_TORRENT_SIZE = 10 * 1024 * 1024  # 10 MB
 
 router = APIRouter()
 
@@ -14,34 +15,33 @@ def get_engine(request: Request):
     return request.app.state.engine
 
 
-class AddTorrentRequest(BaseModel):
-    source: str
-    save_path: Optional[str] = None
-
-
 @router.post("/tasks")
 async def add_task(
     request: Request,
     source: Optional[str] = Form(None),
-    save_path: Optional[str] = Form(None),
     file: Optional[UploadFile] = File(None),
 ):
     engine = get_engine(request)
 
     if file:
-        suffix = ".torrent"
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            content = await file.read()
+        content = await file.read()
+        if len(content) > MAX_TORRENT_SIZE:
+            raise HTTPException(status_code=400, detail="Torrent file too large (max 10 MB)")
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".torrent") as tmp:
             tmp.write(content)
+            tmp.flush()
             tmp_path = tmp.name
         try:
-            task_id = engine.add_torrent(tmp_path, save_path)
+            task_id = engine.add_torrent(tmp_path)
         finally:
             Path(tmp_path).unlink(missing_ok=True)
     elif source:
-        task_id = engine.add_torrent(source, save_path)
+        source = source.strip()
+        if not source.startswith("magnet:"):
+            raise HTTPException(status_code=400, detail="Only magnet links are supported for the source parameter. Use file upload for .torrent files.")
+        task_id = engine.add_torrent(source)
     else:
-        raise HTTPException(status_code=400, detail="Provide 'source' (magnet/path) or upload a .torrent file")
+        raise HTTPException(status_code=400, detail="Provide 'source' (magnet URI) or upload a .torrent file")
 
     return {"id": task_id}
 

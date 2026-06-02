@@ -4,10 +4,9 @@ const http = axios.create({ baseURL: '/api' })
 
 export const tasks = {
   list: () => http.get('/tasks'),
-  add: (source, savePath, file) => {
+  add: (source, file) => {
     const formData = new FormData()
     if (source) formData.append('source', source)
-    if (savePath) formData.append('save_path', savePath)
     if (file) formData.append('file', file)
     return http.post('/tasks', formData)
   },

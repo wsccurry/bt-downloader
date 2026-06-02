@@ -20,7 +20,7 @@ class ConnectionManager:
     async def broadcast(self, data: dict):
         msg = json.dumps(data)
         dead = []
-        for ws in self.connections:
+        for ws in list(self.connections):
             try:
                 await ws.send_text(msg)
             except Exception:
@@ -39,4 +39,6 @@ async def ws_tasks(websocket: WebSocket):
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(websocket)

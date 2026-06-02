@@ -1,7 +1,7 @@
 <template>
   <el-dialog v-model="visible" title="Add Torrent" width="500px">
     <el-form label-position="top">
-      <el-form-item label="Magnet URI or Torrent File Path">
+      <el-form-item label="Magnet URI">
         <el-input v-model="source" placeholder="magnet:?xt=urn:btih:..." clearable />
       </el-form-item>
       <el-form-item label="Or Upload .torrent File">
@@ -14,9 +14,6 @@
         >
           <el-button type="primary" plain>Select File</el-button>
         </el-upload>
-      </el-form-item>
-      <el-form-item label="Save Path (optional)">
-        <el-input v-model="savePath" placeholder="Leave empty for default" clearable />
       </el-form-item>
     </el-form>
     <template #footer>
@@ -33,7 +30,6 @@ import { ElMessage } from 'element-plus'
 
 const visible = ref(false)
 const source = ref('')
-const savePath = ref('')
 const loading = ref(false)
 const uploadRef = ref()
 const selectedFile = ref(null)
@@ -45,11 +41,10 @@ function onFileChange(file) {
 async function submit() {
   loading.value = true
   try {
-    await tasks.add(source.value || null, savePath.value || null, selectedFile.value)
+    await tasks.add(source.value || null, selectedFile.value)
     ElMessage.success('Torrent added')
     visible.value = false
     source.value = ''
-    savePath.value = ''
     selectedFile.value = null
     if (uploadRef.value) uploadRef.value.clearFiles()
   } catch (e) {

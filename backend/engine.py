@@ -1,3 +1,4 @@
+import logging
 import libtorrent as lt
 import threading
 import time
@@ -7,6 +8,8 @@ from pathlib import Path
 from config import AppConfig
 from models import TaskStatus, FileInfo, STATE_MAP, TorrentState
 from services.tracker_updater import TrackerUpdater
+
+logger = logging.getLogger(__name__)
 
 
 class TorrentEngine:
@@ -19,19 +22,18 @@ class TorrentEngine:
         self._alert_callbacks: list[Callable] = []
         self._running = False
         self._thread: Optional[threading.Thread] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._id_counter = 0
 
     @classmethod
     def get_instance(cls, config: AppConfig) -> "TorrentEngine":
-        if cls._instance is None:
+        if cls._instance is None or cls._instance.session is None:
             cls._instance = cls(config)
         return cls._instance
 
     def start(self) -> None:
         sp = lt.settings_pack()
 
-        # Alert mask: capture all relevant events
         sp.set_int(
             lt.settings_pack.alert_mask,
             int(
@@ -43,12 +45,10 @@ class TorrentEngine:
             ),
         )
 
-        # Listening port
         sp.set_str(lt.settings_pack.listen_interfaces, f"0.0.0.0:{self.config.listen_port}")
 
-        # Anti-throttling: encryption
         enc_policy = {
-            "prefer": int(lt.enc_policy.pe_enabled),
+            "prefer": int(lt.enc_policy.pe_enable),
             "force": int(lt.enc_policy.pe_forced),
             "disabled": int(lt.enc_policy.pe_disabled),
         }
@@ -57,15 +57,12 @@ class TorrentEngine:
         sp.set_int(lt.settings_pack.allowed_enc_level, int(lt.enc_level.pe_rc4))
         sp.set_bool(lt.settings_pack.prefer_rc4, True)
 
-        # Anti-throttling: uTP over UDP
         sp.set_bool(lt.settings_pack.enable_outgoing_utp, self.config.enable_utp)
         sp.set_bool(lt.settings_pack.enable_incoming_utp, self.config.enable_utp)
 
-        # DHT / LSD / PEX
         sp.set_bool(lt.settings_pack.enable_dht, self.config.enable_dht)
         sp.set_bool(lt.settings_pack.enable_lsd, self.config.enable_lsd)
 
-        # High-speed tuning
         cache_blocks = (self.config.disk_cache_mb * 1024 * 1024) // 16384
         sp.set_int(lt.settings_pack.cache_size, cache_blocks)
         sp.set_int(lt.settings_pack.connections_limit, self.config.max_connections_global)
@@ -85,26 +82,31 @@ class TorrentEngine:
 
     def stop(self) -> None:
         self._running = False
-        if self._thread:
-            self._thread.join(timeout=5)
-        if hasattr(self, "tracker_updater"):
-            self.tracker_updater.stop()
-        if self.session:
-            self.session.pause()
-            for task_id, h in self.handles.items():
-                if h.is_valid():
-                    h.save_resume_data()
-            time.sleep(1)
-            del self.session
-            self.session = None
-        TorrentEngine._instance = None
+        try:
+            if self._thread:
+                self._thread.join(timeout=5)
+            if hasattr(self, "tracker_updater"):
+                self.tracker_updater.stop()
+            if self.session:
+                self.session.pause()
+                for task_id, h in self.handles.items():
+                    if h.is_valid():
+                        h.save_resume_data()
+                time.sleep(1)
+                del self.session
+                self.session = None
+        except Exception:
+            logger.exception("Error during engine stop")
+        finally:
+            TorrentEngine._instance = None
 
     def _alert_loop(self) -> None:
         while self._running:
             if not self.session:
                 time.sleep(0.1)
                 continue
-            alerts = self.session.pop_alerts()
+            with self._lock:
+                alerts = self.session.pop_alerts()
             for alert in alerts:
                 self._dispatch_alert(alert)
             time.sleep(0.1)
@@ -114,7 +116,7 @@ class TorrentEngine:
             try:
                 cb(alert)
             except Exception:
-                pass
+                logger.exception("Alert callback error")
 
     def on_alert(self, callback: Callable) -> None:
         self._alert_callbacks.append(callback)
@@ -132,16 +134,14 @@ class TorrentEngine:
                 raise FileNotFoundError(f"Torrent file not found: {source}")
             atp.ti = lt.torrent_info(str(torrent_path))
 
-        handle = self.session.add_torrent(atp)
-
         with self._lock:
+            handle = self.session.add_torrent(atp)
             self._id_counter += 1
             task_id = str(self._id_counter)
             self.handles[task_id] = handle
-
-        if hasattr(self, 'tracker_updater'):
-            for url in self.tracker_updater.get_trackers():
-                handle.add_tracker(lt.announce_entry(url))
+            if hasattr(self, 'tracker_updater'):
+                for url in self.tracker_updater.get_trackers():
+                    handle.add_tracker(lt.announce_entry(url))
 
         return task_id
 
@@ -151,10 +151,12 @@ class TorrentEngine:
             h.add_tracker(lt.announce_entry(url))
 
     def remove_torrent(self, task_id: str, delete_files: bool = False) -> None:
-        h = self._get_handle(task_id)
         with self._lock:
+            h = self.handles.get(task_id)
+            if not h or not h.is_valid():
+                raise KeyError(f"Invalid task ID: {task_id}")
+            self.session.remove_torrent(h, lt.session.delete_files if delete_files else 0)
             del self.handles[task_id]
-        self.session.remove_torrent(h, lt.session.delete_files if delete_files else 0)
 
     def pause(self, task_id: str) -> None:
         h = self._get_handle(task_id)
@@ -196,13 +198,31 @@ class TorrentEngine:
         )
 
     def get_all_status(self) -> list[TaskStatus]:
-        results = []
         with self._lock:
-            for task_id in list(self.handles.keys()):
-                try:
-                    results.append(self.get_status(task_id))
-                except Exception:
-                    pass
+            items = list(self.handles.items())
+        results = []
+        for task_id, h in items:
+            try:
+                if not h.is_valid():
+                    continue
+                st = h.status()
+                name = st.name if st.name else f"Torrent-{task_id}"
+                state = STATE_MAP.get(st.state, TorrentState.UNKNOWN)
+                if bool(st.flags & lt.torrent_flags.paused):
+                    state = TorrentState.PAUSED
+                total_size = 0
+                if h.torrent_file():
+                    total_size = h.torrent_file().total_size()
+                results.append(TaskStatus(
+                    id=task_id, name=name, state=state,
+                    progress=round(st.progress, 4),
+                    download_rate=st.download_rate, upload_rate=st.upload_rate,
+                    seeds=st.num_seeds, peers=st.num_peers,
+                    total_size=total_size, downloaded=st.total_done,
+                    save_path=st.save_path,
+                ))
+            except Exception:
+                pass
         return results
 
     def get_files(self, task_id: str) -> list[FileInfo]:
@@ -238,6 +258,8 @@ class TorrentEngine:
             h.unset_flags(lt.torrent_flags.sequential_download)
 
     def set_bandwidth_limit(self, direction: str, bytes_per_sec: int) -> None:
+        if not self.session:
+            return
         if direction == "download":
             self.config.download_rate_limit = bytes_per_sec
             sp = lt.settings_pack()
@@ -259,6 +281,12 @@ class TorrentEngine:
     def set_piece_deadline(self, task_id: str, piece_index: int, deadline_ms: int) -> None:
         h = self._get_handle(task_id)
         h.set_piece_deadline(piece_index, deadline_ms)
+
+    def pop_alerts(self) -> list:
+        if not self.session:
+            return []
+        with self._lock:
+            return self.session.pop_alerts()
 
     def _get_handle(self, task_id: str) -> lt.torrent_handle:
         with self._lock:

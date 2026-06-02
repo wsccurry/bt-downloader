@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -14,6 +16,9 @@ from api.settings import router as settings_router
 from api.stream import router as stream_router
 from api.ws import router as ws_router
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -27,13 +32,16 @@ async def lifespan(app: FastAPI):
 
     async def broadcast_status():
         while True:
-            tasks_list = engine.get_all_status()
-            data = {
-                "type": "task_update",
-                "tasks": [t.model_dump() for t in tasks_list],
-            }
-            from api.ws import manager
-            await manager.broadcast(data)
+            try:
+                tasks_list = engine.get_all_status()
+                data = {
+                    "type": "task_update",
+                    "tasks": [t.model_dump() for t in tasks_list],
+                }
+                from api.ws import manager
+                await manager.broadcast(data)
+            except Exception:
+                logger.exception("Broadcast error")
             await asyncio.sleep(1)
 
     broadcast_task = asyncio.create_task(broadcast_status())
@@ -41,6 +49,10 @@ async def lifespan(app: FastAPI):
     yield
 
     broadcast_task.cancel()
+    try:
+        await broadcast_task
+    except asyncio.CancelledError:
+        pass
     engine.stop()
 
 
@@ -49,7 +61,6 @@ app = FastAPI(title="BT Downloader", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -73,8 +84,6 @@ async def get_stats():
         total_tasks=len(tasks_list),
     )
 
-
-import os
 
 static_dir = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
 if os.path.isdir(static_dir):
