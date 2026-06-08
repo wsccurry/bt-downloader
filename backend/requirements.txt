@@ -1,5 +1,11 @@
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
 python-multipart==0.0.20
-libtorrent-rasterbar==2.0.11
+# libtorrent 2.0.11: Windows wheels available for Python 3.11, 3.12
+libtorrent==2.0.11
 httpx==0.28.1
+
+# Desktop client dependencies
+pywebview==5.4
+pystray==0.19.5
+Pillow==11.2.1

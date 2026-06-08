@@ -106,8 +106,20 @@ async def stream_file(request: Request, task_id: str, file_index: int):
 
     captured_handle = h
 
+    # Shared state between callback and generator
+    pending_pieces: dict[int, bytes] = {}
+    piece_event = asyncio.Event()
+
+    def on_piece_alert(alert):
+        if isinstance(alert, lt.read_piece_alert) and not alert.error:
+            if alert.handle == captured_handle:
+                pending_pieces[alert.piece] = bytes(alert.buffer[:alert.size])
+                piece_event.set()
+
+    engine.on_alert(on_piece_alert)
+
     async def generate():
-        pending_pieces: dict[int, bytes] = {}
+        nonlocal pending_pieces
         next_to_yield = req_start_piece
         last_progress = time.monotonic()
 
@@ -140,24 +152,22 @@ async def stream_file(request: Request, task_id: str, file_index: int):
                     logger.warning("Stream timeout for task %s at piece %d", task_id, next_to_yield)
                     return
 
-                alerts = engine.pop_alerts()
-                for alert in alerts:
-                    if isinstance(alert, lt.read_piece_alert) and not alert.error:
-                        if alert.handle == captured_handle:
-                            pending_pieces[alert.piece] = bytes(alert.buffer[:alert.size])
-
                 if len(pending_pieces) > 20:
                     to_discard = [k for k in pending_pieces if k < next_to_yield]
                     for k in to_discard:
                         del pending_pieces[k]
 
-                await asyncio.sleep(0.05)
-        finally:
-            if next_to_yield > req_end_piece:
                 try:
-                    engine.sequential_download(task_id, enable=False)
-                except KeyError:
+                    await asyncio.wait_for(piece_event.wait(), timeout=0.1)
+                except asyncio.TimeoutError:
                     pass
+                piece_event.clear()
+        finally:
+            engine.remove_alert_callback(on_piece_alert)
+            try:
+                engine.sequential_download(task_id, enable=False)
+            except KeyError:
+                pass
 
     headers = {
         "Content-Type": content_type,

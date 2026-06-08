@@ -32,7 +32,7 @@ async def add_task(
             tmp.flush()
             tmp_path = tmp.name
         try:
-            task_id = engine.add_torrent(tmp_path)
+            task_id = engine.add_torrent(tmp_path, torrent_data=content)
         finally:
             Path(tmp_path).unlink(missing_ok=True)
     elif source:

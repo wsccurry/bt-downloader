@@ -1,7 +1,8 @@
 from fastapi import APIRouter, Request, HTTPException
 from pydantic import BaseModel, field_validator
+import libtorrent as lt
 
-from config import AppConfig, save_config
+from config import AppConfig, save_config, detect_runtime
 
 router = APIRouter()
 
@@ -19,6 +20,7 @@ class UpdateSettingsRequest(BaseModel):
     upload_rate_limit: int | None = None
     download_dir: str | None = None
     auto_update_trackers: bool | None = None
+    ssrf_mitigation: bool | None = None
 
     @field_validator("listen_port")
     @classmethod
@@ -54,6 +56,12 @@ async def get_settings(request: Request):
     return request.app.state.config
 
 
+@router.get("/system-info")
+async def get_system_info(request: Request):
+    engine = request.app.state.engine
+    return engine.get_runtime_info()
+
+
 @router.put("/settings")
 async def update_settings(request: Request):
     body = await request.json()
@@ -63,20 +71,54 @@ async def update_settings(request: Request):
         raise HTTPException(status_code=422, detail=str(e))
 
     config: AppConfig = request.app.state.config
+    in_docker = detect_runtime() == "docker"
+
     for field_name, value in update.model_dump(exclude_none=True).items():
+        if in_docker and field_name == "ssrf_mitigation":
+            continue
         setattr(config, field_name, value)
     save_config(config)
 
     engine = request.app.state.engine
     if engine and engine.session:
-        import libtorrent as lt
-        sp = lt.settings_pack()
+        new_settings = {}
         if update.download_rate_limit is not None:
-            sp.set_int(lt.settings_pack.download_rate_limit, config.download_rate_limit)
+            new_settings["download_rate_limit"] = config.download_rate_limit
         if update.upload_rate_limit is not None:
-            sp.set_int(lt.settings_pack.upload_rate_limit, config.upload_rate_limit)
+            new_settings["upload_rate_limit"] = config.upload_rate_limit
         if update.listen_port is not None:
-            sp.set_str(lt.settings_pack.listen_interfaces, f"0.0.0.0:{config.listen_port}")
-        engine.session.apply_settings(sp)
+            new_settings["listen_interfaces"] = f"0.0.0.0:{config.listen_port}"
+        if update.ssrf_mitigation is not None and not in_docker:
+            new_settings["ssrf_mitigation"] = config.ssrf_mitigation
+        if update.encryption_mode is not None:
+            enc_policy = {
+                "prefer": int(lt.enc_policy.pe_enabled),
+                "force": int(lt.enc_policy.pe_forced),
+                "disabled": int(lt.enc_policy.pe_disabled),
+            }
+            new_settings["out_enc_policy"] = enc_policy[config.encryption_mode]
+            new_settings["in_enc_policy"] = enc_policy[config.encryption_mode]
+        if update.enable_utp is not None and not in_docker:
+            new_settings["enable_outgoing_utp"] = config.enable_utp
+            new_settings["enable_incoming_utp"] = config.enable_utp
+        if update.enable_dht is not None and not in_docker:
+            new_settings["enable_dht"] = config.enable_dht
+        if update.enable_lsd is not None and not in_docker:
+            new_settings["enable_lsd"] = config.enable_lsd
+        if update.disk_cache_mb is not None:
+            new_settings["cache_size"] = (config.disk_cache_mb * 1024 * 1024) // 16384
+        if update.max_connections_global is not None:
+            new_settings["connections_limit"] = config.max_connections_global
+        if update.active_downloads is not None:
+            new_settings["active_downloads"] = config.active_downloads
+        if new_settings:
+            engine.session.apply_settings(new_settings)
+
+        # Handle tracker updater start/stop
+        if update.auto_update_trackers is not None and hasattr(engine, "tracker_updater"):
+            if config.auto_update_trackers and not engine.tracker_updater._running:
+                engine.tracker_updater.start()
+            elif not config.auto_update_trackers and engine.tracker_updater._running:
+                engine.tracker_updater.stop()
 
     return config

@@ -85,6 +85,7 @@ async def get_stats():
     )
 
 
-static_dir = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
+_static_env = os.environ.get("BT_STATIC_DIR")
+static_dir = _static_env if _static_env else os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
 if os.path.isdir(static_dir):
     app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")

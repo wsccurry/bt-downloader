@@ -27,6 +27,10 @@ export const stats = {
   get: () => http.get('/stats'),
 }
 
+export const system = {
+  getInfo: () => http.get('/system-info'),
+}
+
 export function createTaskWebSocket(onMessage) {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const ws = new WebSocket(`${protocol}//${window.location.host}/ws/tasks`)

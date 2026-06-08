@@ -3,6 +3,12 @@ from pathlib import Path
 from pydantic import BaseModel
 
 
+def detect_runtime() -> str:
+    if Path("/.dockerenv").exists():
+        return "docker"
+    return "native"
+
+
 class AppConfig(BaseModel):
     listen_port: int = 6881
     download_dir: str = str(Path.home() / "Downloads" / "bt-downloader")
@@ -14,11 +20,12 @@ class AppConfig(BaseModel):
     max_connections_global: int = 800
     max_connections_per_torrent: int = 200
     active_downloads: int = 10
-    disk_cache_mb: int = 256
+    disk_cache_mb: int = 128
     download_rate_limit: int = 0  # 0 = unlimited
     upload_rate_limit: int = 0
     auto_update_trackers: bool = True
-    tracker_list_url: str = "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt"
+    tracker_list_url: str = "https://cdn.jsdelivr.net/gh/XIU2/TrackersListCollection@master/all.txt"
+    ssrf_mitigation: bool = True
 
 
 CONFIG_PATH = Path.home() / ".bt-downloader" / "config.json"

@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+venv/
+.venv/
+
+# Node
+node_modules/
+
+# Build output
+frontend/dist/
+
+# PyInstaller
+build/
+dist/
+output/
+*.spec.bak
+
+# IDE
+.idea/
+.vscode/
+*.sw?
+*.suo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Config (user-specific, contains local paths)
+# Note: not ignored - config is stored in ~/.bt-downloader/ outside the project
